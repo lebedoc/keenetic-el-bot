@@ -7,10 +7,11 @@ from telegram import Bot, Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()  # Наприклад: https://el-golovatogo-bot.onrender.com
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 EVENT_SECRET = os.getenv("EVENT_SECRET", "").strip()
-NOTIFY_CHAT_ID_ENV = os.getenv("NOTIFY_CHAT_ID", "").strip()
+ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
+EXTRA_CHAT_IDS_ENV = os.getenv("EXTRA_CHAT_IDS", "").strip()  # Наприклад: 123456789
 
 STATE_FILE = "state.json"
 KYIV_TZ = timezone(timedelta(hours=2))
@@ -32,6 +33,20 @@ UA_MONTHS = {
 }
 
 
+def parse_chat_id(raw: str) -> int | None:
+    raw = raw.strip()
+    return int(raw) if raw and raw.lstrip("-").isdigit() else None
+
+
+def get_extra_env_ids() -> list[int]:
+    ids = []
+    for part in EXTRA_CHAT_IDS_ENV.split(","):
+        cid = parse_chat_id(part)
+        if cid is not None:
+            ids.append(cid)
+    return ids
+
+
 def load_local_state() -> dict:
     if os.path.exists(STATE_FILE):
         try:
@@ -48,50 +63,78 @@ def save_local_state(state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-async def load_persistent_state(bot: Bot, chat_id: int) -> dict:
+def resolve_admin_chat_id(fallback_chat_id: int | None = None) -> int | None:
+    env_admin = parse_chat_id(ADMIN_CHAT_ID_ENV)
+    if env_admin is not None:
+        return env_admin
+
+    local = load_local_state()
+    meta = local.get("_meta") if isinstance(local.get("_meta"), dict) else {}
+    saved_admin = meta.get("admin_chat_id") or meta.get("chat_id")
+    if isinstance(saved_admin, int):
+        return saved_admin
+
+    return fallback_chat_id
+
+
+async def load_persistent_state(bot: Bot, fallback_chat_id: int | None = None) -> tuple[dict, int | None]:
+    admin_id = resolve_admin_chat_id(fallback_chat_id)
     local = load_local_state()
     if local:
-        return local
+        return local, admin_id
 
-    try:
-        chat = await bot.get_chat(chat_id)
-        pinned = getattr(chat, "pinned_message", None)
-        if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
-            raw_json = pinned.text[len(STATE_HEADER):].strip()
-            data = json.loads(raw_json)
-            if isinstance(data, dict):
-                save_local_state(data)
-                return data
-    except Exception as e:
-        print(f"Не вдалося прочитати стан із закріпленого повідомлення: {e}")
+    if admin_id is not None:
+        try:
+            chat = await bot.get_chat(admin_id)
+            pinned = getattr(chat, "pinned_message", None)
+            if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
+                raw_json = pinned.text[len(STATE_HEADER):].strip()
+                data = json.loads(raw_json)
+                if isinstance(data, dict):
+                    save_local_state(data)
+                    return data, admin_id
+        except Exception as e:
+            print(f"Не вдалося прочитати стан із закріпленого повідомлення: {e}")
 
-    return {}
+    return {}, admin_id
 
 
-async def save_persistent_state(bot: Bot, chat_id: int, state: dict) -> None:
+async def save_persistent_state(bot: Bot, admin_chat_id: int, state: dict) -> None:
     save_local_state(state)
     payload = f"{STATE_HEADER}\n{json.dumps(state, ensure_ascii=False)}"
 
     try:
-        chat = await bot.get_chat(chat_id)
+        chat = await bot.get_chat(admin_chat_id)
         pinned = getattr(chat, "pinned_message", None)
         if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
             if pinned.text != payload:
                 await bot.edit_message_text(
-                    chat_id=chat_id,
+                    chat_id=admin_chat_id,
                     message_id=pinned.message_id,
                     text=payload,
                 )
             return
 
-        sent = await bot.send_message(chat_id=chat_id, text=payload)
+        sent = await bot.send_message(chat_id=admin_chat_id, text=payload)
         await bot.pin_chat_message(
-            chat_id=chat_id,
+            chat_id=admin_chat_id,
             message_id=sent.message_id,
             disable_notification=True,
         )
     except Exception as e:
         print(f"Не вдалося зберегти стан у закріплене повідомлення: {e}")
+
+
+def get_all_recipients(state: dict, admin_chat_id: int) -> list[int]:
+    meta = state.get("_meta") if isinstance(state.get("_meta"), dict) else {}
+    subs = meta.get("subscribers") if isinstance(meta.get("subscribers"), list) else []
+    recipients = {admin_chat_id}
+    for cid in subs:
+        if isinstance(cid, int):
+            recipients.add(cid)
+    for cid in get_extra_env_ids():
+        recipients.add(cid)
+    return list(recipients)
 
 
 def format_duration(seconds: float) -> str:
@@ -175,88 +218,10 @@ def parse_keenetic_message(text: str, fallback_dt: datetime):
     return client, status, event_dt
 
 
-async def process_event_text(bot: Bot, text: str, chat_id: int | None, fallback_dt: datetime):
-    parsed = parse_keenetic_message(text, fallback_dt)
-    if not parsed:
-        return False, "Не вдалося розпізнати формат повідомлення Keenetic."
-
-    target_chat_id = chat_id
-    local = load_local_state()
-    if not target_chat_id and isinstance(local.get("_meta"), dict):
-        target_chat_id = local["_meta"].get("chat_id")
-    if not target_chat_id and NOTIFY_CHAT_ID_ENV.lstrip("-").isdigit():
-        target_chat_id = int(NOTIFY_CHAT_ID_ENV)
-
-    if not target_chat_id:
-        return False, "Невідомий chat_id. Напиши боту /status у чаті, щоб зафіксувати chat_id."
-
-    client, status, event_dt = parsed
-    state = await load_persistent_state(bot, target_chat_id)
-    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
-    meta["chat_id"] = target_chat_id
-    state["_meta"] = meta
-
-    client_state = state.get(client, {}) if isinstance(state.get(client), dict) else {}
-    outage_count = int(client_state.get("outage_count", 0))
-    total_disc_sec = float(client_state.get("total_disconnected_seconds", 0.0))
-
-    duration_line = ""
-    if status == "connected":
-        last_disc = client_state.get("last_disconnected")
-        if last_disc:
-            prev_dt = datetime.fromisoformat(last_disc)
-            diff = (event_dt - prev_dt).total_seconds()
-            if diff >= 0:
-                duration_line = f"\n⏱ Не було: *{format_duration(diff)}*"
-                if client_state.get("last_status") == "disconnected":
-                    outage_count += 1
-                    total_disc_sec += diff
-        client_state["last_connected"] = event_dt.isoformat()
-        status_label = "🟢 Підключено"
-    else:
-        last_conn = client_state.get("last_connected")
-        if last_conn:
-            prev_dt = datetime.fromisoformat(last_conn)
-            diff = (event_dt - prev_dt).total_seconds()
-            if diff >= 0:
-                duration_line = f"\n⏱ Було підключено: *{format_duration(diff)}*"
-        client_state["last_disconnected"] = event_dt.isoformat()
-        status_label = "🔴 Відключено"
-
-    client_state["last_status"] = status
-    client_state["last_change"] = event_dt.isoformat()
-    client_state["outage_count"] = outage_count
-    client_state["total_disconnected_seconds"] = total_disc_sec
-
-    state[client] = client_state
-    await save_persistent_state(bot, target_chat_id, state)
-
-    reply = (
-        f"📌 *{client}*\n"
-        f"{status_label}\n"
-        f"🕒 Час: `{event_dt.strftime('%d.%m %H:%M:%S')}`"
-        f"{duration_line}"
-    )
-    await bot.send_message(chat_id=target_chat_id, text=reply, parse_mode="Markdown")
-    return True, "OK"
-
-
-async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    if not msg:
-        return
-
-    state = await load_persistent_state(context.bot, msg.chat_id)
-    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
-    if meta.get("chat_id") != msg.chat_id:
-        meta["chat_id"] = msg.chat_id
-        state["_meta"] = meta
-        await save_persistent_state(context.bot, msg.chat_id, state)
-
+def build_status_text(state: dict) -> str:
     clients = {k: v for k, v in state.items() if k != "_meta" and isinstance(v, dict)}
     if not clients:
-        await msg.reply_text("Поки що немає збережених даних про клієнтів.")
-        return
+        return "Поки що немає збережених даних про клієнтів."
 
     now_local = datetime.now(KYIV_TZ).replace(tzinfo=None)
     blocks = ["📊 *Поточний стан клієнтів:*"]
@@ -290,7 +255,136 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         blocks.append("\n".join(lines))
 
-    await msg.reply_text("\n".join(blocks), parse_mode="Markdown")
+    return "\n".join(blocks)
+
+
+async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fallback_dt: datetime):
+    parsed = parse_keenetic_message(text, fallback_dt)
+    if not parsed:
+        return False, "Не вдалося розпізнати формат повідомлення Keenetic."
+
+    state, admin_chat_id = await load_persistent_state(bot, source_chat_id)
+    if admin_chat_id is None:
+        return False, "Невідомий головний chat_id. Спочатку напиши /start або /status зі свого акаунта."
+
+    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+    meta["admin_chat_id"] = admin_chat_id
+    state["_meta"] = meta
+
+    client, status, event_dt = parsed
+    client_state = state.get(client, {}) if isinstance(state.get(client), dict) else {}
+    outage_count = int(client_state.get("outage_count", 0))
+    total_disc_sec = float(client_state.get("total_disconnected_seconds", 0.0))
+
+    duration_line = ""
+    if status == "connected":
+        last_disc = client_state.get("last_disconnected")
+        if last_disc:
+            prev_dt = datetime.fromisoformat(last_disc)
+            diff = (event_dt - prev_dt).total_seconds()
+            if diff >= 0:
+                duration_line = f"\n⏱ Не було: *{format_duration(diff)}*"
+                if client_state.get("last_status") == "disconnected":
+                    outage_count += 1
+                    total_disc_sec += diff
+        client_state["last_connected"] = event_dt.isoformat()
+        status_label = "🟢 Підключено"
+    else:
+        last_conn = client_state.get("last_connected")
+        if last_conn:
+            prev_dt = datetime.fromisoformat(last_conn)
+            diff = (event_dt - prev_dt).total_seconds()
+            if diff >= 0:
+                duration_line = f"\n⏱ Було підключено: *{format_duration(diff)}*"
+        client_state["last_disconnected"] = event_dt.isoformat()
+        status_label = "🔴 Відключено"
+
+    client_state["last_status"] = status
+    client_state["last_change"] = event_dt.isoformat()
+    client_state["outage_count"] = outage_count
+    client_state["total_disconnected_seconds"] = total_disc_sec
+
+    state[client] = client_state
+    await save_persistent_state(bot, admin_chat_id, state)
+
+    reply = (
+        f"📌 *{client}*\n"
+        f"{status_label}\n"
+        f"🕒 Час: `{event_dt.strftime('%d.%m %H:%M:%S')}`"
+        f"{duration_line}"
+    )
+
+    for recipient_id in get_all_recipients(state, admin_chat_id):
+        try:
+            await bot.send_message(chat_id=recipient_id, text=reply, parse_mode="Markdown")
+        except Exception as e:
+            print(f"Не вдалося надіслати сповіщення в чат {recipient_id}: {e}")
+
+    return True, "OK"
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    state, admin_chat_id = await load_persistent_state(context.bot, msg.chat_id)
+    if admin_chat_id is None:
+        admin_chat_id = msg.chat_id
+
+    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+    meta["admin_chat_id"] = admin_chat_id
+    subs = meta.get("subscribers") if isinstance(meta.get("subscribers"), list) else []
+
+    if msg.chat_id != admin_chat_id and msg.chat_id not in subs:
+        subs.append(msg.chat_id)
+    meta["subscribers"] = subs
+    state["_meta"] = meta
+
+    await save_persistent_state(context.bot, admin_chat_id, state)
+
+    status_text = build_status_text(state)
+    await msg.reply_text(
+        f"✅ Сповіщення підключено для цього чату.\n"
+        f"Команди: /status — поточний стан, /stop — вимкнути сповіщення.\n\n{status_text}",
+        parse_mode="Markdown",
+    )
+
+
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    state, admin_chat_id = await load_persistent_state(context.bot, msg.chat_id)
+    if admin_chat_id is None:
+        return
+
+    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+    subs = meta.get("subscribers") if isinstance(meta.get("subscribers"), list) else []
+    if msg.chat_id in subs:
+        subs.remove(msg.chat_id)
+        meta["subscribers"] = subs
+        state["_meta"] = meta
+        await save_persistent_state(context.bot, admin_chat_id, state)
+
+    await msg.reply_text("🔕 Сповіщення для цього чату вимкнено. Щоб увімкнути знову — /start.")
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    state, admin_chat_id = await load_persistent_state(context.bot, msg.chat_id)
+    if admin_chat_id is not None:
+        meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+        if meta.get("admin_chat_id") != admin_chat_id:
+            meta["admin_chat_id"] = admin_chat_id
+            state["_meta"] = meta
+            await save_persistent_state(context.bot, admin_chat_id, state)
+
+    await msg.reply_text(build_status_text(state), parse_mode="Markdown")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -400,6 +494,8 @@ async def _serve_http(app):
 
 async def run_app():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
 
