@@ -158,6 +158,11 @@ def format_dt(iso_str: str | None) -> str:
         return iso_str
 
 
+def format_client_name(client: str) -> str:
+    cleaned = re.sub(r"\s*\bбойлер\b\s*", " ", client, flags=re.IGNORECASE).strip()
+    return cleaned or client
+
+
 def parse_keenetic_message(text: str, fallback_dt: datetime):
     client = None
     status = None
@@ -239,9 +244,9 @@ def build_status_text(state: dict) -> str:
         else:
             badge = f"⚪ Невідомо (`{current_status}`)"
 
+        display_name = format_client_name(client)
         lines = [
-            f"\n📌 *{client}*",
-            f"Статус: {badge}",
+            f"\n{badge}  📌 *{display_name}*",
             f"🕒 Остання зміна: `{format_dt(last_change)}`",
             f"🔢 Відключень зафіксовано: *{outage_count}*",
             f"⏳ Накопичено без зв'язку: *{format_duration(total_disc_sec)}*",
@@ -307,9 +312,9 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
     state[client] = client_state
     await save_persistent_state(bot, admin_chat_id, state)
 
+    display_name = format_client_name(client)
     reply = (
-        f"📌 *{client}*\n"
-        f"{status_label}\n"
+        f"{status_label}  📌 *{display_name}*\n"
         f"🕒 Час: `{event_dt.strftime('%d.%m %H:%M:%S')}`"
         f"{duration_line}"
     )
