@@ -3,19 +3,36 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from telegram import Bot, Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 EVENT_SECRET = os.getenv("EVENT_SECRET", "").strip()
 ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
-EXTRA_CHAT_IDS_ENV = os.getenv("EXTRA_CHAT_IDS", "").strip()  # Наприклад: 123456789
+EXTRA_CHAT_IDS_ENV = os.getenv("EXTRA_CHAT_IDS", "").strip()
 
 STATE_FILE = "state.json"
 KYIV_TZ = timezone(timedelta(hours=2))
 STATE_HEADER = "⚙️ STATE_DB (не видаляти):"
+
+BTN_STATUS = "📊 Статус"
+BTN_RESET = "🔄 Скинути статистику"
 
 UA_MONTHS = {
     "січня": 1,
@@ -31,6 +48,24 @@ UA_MONTHS = {
     "листопада": 11,
     "грудня": 12,
 }
+
+
+def get_main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(BTN_STATUS), KeyboardButton(BTN_RESET)]],
+        resize_keyboard=True,
+    )
+
+
+def get_reset_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Так, скинути", callback_data="confirm_reset"),
+                InlineKeyboardButton("❌ Скасувати", callback_data="cancel_reset"),
+            ]
+        ]
+    )
 
 
 def parse_chat_id(raw: str) -> int | None:
@@ -229,7 +264,7 @@ def build_status_text(state: dict) -> str:
         return "Поки що немає збережених даних про клієнтів."
 
     now_local = datetime.now(KYIV_TZ).replace(tzinfo=None)
-    blocks = ["📊 *Поточний стан клієнтів:*"]
+    blocks = ["📊 *Поточний стан:*"]
 
     for client, info in clients.items():
         current_status = info.get("last_status", "unknown")
@@ -246,7 +281,8 @@ def build_status_text(state: dict) -> str:
 
         display_name = format_client_name(client)
         lines = [
-            f"\n{badge}  📌 *{display_name}*",
+            f"\n{badge}",
+            f"📌 *{display_name}*",
             f"🕒 Остання зміна: `{format_dt(last_change)}`",
             f"🔢 Відключень зафіксовано: *{outage_count}*",
             f"⏳ Накопичено без зв'язку: *{format_duration(total_disc_sec)}*",
@@ -270,7 +306,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
 
     state, admin_chat_id = await load_persistent_state(bot, source_chat_id)
     if admin_chat_id is None:
-        return False, "Невідомий головний chat_id. Спочатку напиши /start або /status зі свого акаунта."
+        return False, "Невідомий головний chat_id. Спочатку напиши /start у групі."
 
     meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
     meta["admin_chat_id"] = admin_chat_id
@@ -314,14 +350,20 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
 
     display_name = format_client_name(client)
     reply = (
-        f"{status_label}  📌 *{display_name}*\n"
+        f"{status_label}\n"
+        f"📌 *{display_name}*\n"
         f"🕒 Час: `{event_dt.strftime('%d.%m %H:%M:%S')}`"
         f"{duration_line}"
     )
 
     for recipient_id in get_all_recipients(state, admin_chat_id):
         try:
-            await bot.send_message(chat_id=recipient_id, text=reply, parse_mode="Markdown")
+            await bot.send_message(
+                chat_id=recipient_id,
+                text=reply,
+                parse_mode="Markdown",
+                reply_markup=get_main_keyboard(),
+            )
         except Exception as e:
             print(f"Не вдалося надіслати сповіщення в чат {recipient_id}: {e}")
 
@@ -350,9 +392,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     status_text = build_status_text(state)
     await msg.reply_text(
-        f"✅ Сповіщення підключено для цього чату.\n"
-        f"Команди: /status — поточний стан, /stop — вимкнути сповіщення.\n\n{status_text}",
+        f"✅ Сповіщення підключено для цього чату.\n\n{status_text}",
         parse_mode="Markdown",
+        reply_markup=get_main_keyboard(),
     )
 
 
@@ -389,12 +431,63 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             state["_meta"] = meta
             await save_persistent_state(context.bot, admin_chat_id, state)
 
-    await msg.reply_text(build_status_text(state), parse_mode="Markdown")
+    await msg.reply_text(
+        build_status_text(state),
+        parse_mode="Markdown",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    await msg.reply_text(
+        "⚠️ Скинути лічильник відключень і накопичений час без світла?\n"
+        "*(Поточний статус підключення збережеться)*",
+        parse_mode="Markdown",
+        reply_markup=get_reset_confirm_keyboard(),
+    )
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    await query.answer()
+
+    if query.data == "cancel_reset":
+        await query.edit_message_text("❎ Скидання статистики скасовано.")
+        return
+
+    if query.data == "confirm_reset":
+        chat_id = query.message.chat_id
+        state, admin_chat_id = await load_persistent_state(context.bot, chat_id)
+        if admin_chat_id is None:
+            admin_chat_id = chat_id
+
+        for key, info in state.items():
+            if key != "_meta" and isinstance(info, dict):
+                info["outage_count"] = 0
+                info["total_disconnected_seconds"] = 0.0
+
+        await save_persistent_state(context.bot, admin_chat_id, state)
+        await query.edit_message_text("🔄 Статистику відключень обнулено.")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg or not msg.text:
+        return
+
+    text = msg.text.strip()
+    if text == BTN_STATUS:
+        await status_command(update, context)
+        return
+    if text == BTN_RESET:
+        await reset_command(update, context)
         return
 
     source_dt = (
@@ -408,9 +501,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else datetime.now(KYIV_TZ).replace(tzinfo=None)
     )
 
-    ok, err_text = await process_event_text(context.bot, msg.text, msg.chat_id, local_dt)
+    ok, err_text = await process_event_text(context.bot, text, msg.chat_id, local_dt)
     if not ok:
-        await msg.reply_text(err_text)
+        await msg.reply_text(err_text, reply_markup=get_main_keyboard())
 
 
 def _http_response(status_code: int, body: str, content_type: str = "text/plain; charset=utf-8") -> bytes:
@@ -502,6 +595,8 @@ async def run_app():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("reset", reset_command))
+    app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
 
     webhook_path = f"/{BOT_TOKEN}"
