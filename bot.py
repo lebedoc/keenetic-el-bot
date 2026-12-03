@@ -1,322 +1,624 @@
-from datetime import datetime
+import asyncio
+import json
 import os
-import threading
-import time
-from flask import Flask, jsonify, request
-import requests
-
-BOT_TOKEN = os.getenv(
-    "BOT_TOKEN", "8989870675:AAFZdOPxi-OjzEIX0Wl8HPs2jeg3x50MKRU"
+import re
+from datetime import datetime, timedelta, timezone
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
 )
-# Дозволені чати та групи: особистий чат і створена група
-DEFAULT_CHAT_IDS = [
-    "670132933",
-    "-1005838852240",
-]
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
-env_chat_ids = os.getenv("ALLOWED_CHAT_IDS", "").strip()
-if env_chat_ids:
-  ALLOWED_CHAT_IDS = [
-      cid.strip() for cid in env_chat_ids.split(",") if cid.strip()
-  ]
-else:
-  ALLOWED_CHAT_IDS = list(DEFAULT_CHAT_IDS)
-
-REDODO_KEY = os.getenv("REDODO_KEY", "S2e5R6g")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
+EVENT_SECRET = os.getenv("EVENT_SECRET", "").strip()
+ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
+EXTRA_CHAT_IDS_ENV = os.getenv("EXTRA_CHAT_IDS", "").strip()
 
-TG_API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+STATE_FILE = "state.json"
+KYIV_TZ = timezone(timedelta(hours=2))
+STATE_HEADER = "⚙️ STATE_DB (не видаляти):"
 
-app = Flask(__name__)
-state_lock = threading.Lock()
+BTN_STATUS = "📊 Статус"
+BTN_RESET = "🔄 Скинути статистику"
 
-latest_meta = {
-    "ip": None,
-    "ssid": None,
-    "received_at": None,
-    "received_ts": None,
+UA_MONTHS = {
+    "січня": 1,
+    "лютого": 2,
+    "березня": 3,
+    "квітня": 4,
+    "травня": 5,
+    "червня": 6,
+    "липня": 7,
+    "серпня": 8,
+    "вересня": 9,
+    "жовтня": 10,
+    "листопада": 11,
+    "грудня": 12,
 }
-batteries_cache: dict[str, dict] = {}
-last_offset = 0
-polling_started = False
-polling_lock = threading.Lock()
-
-BATTERY_LABELS = {
-    "BAT#1": "Батарея №1",
-    "BAT#2": "Батарея №2",
-    "BAT#3": "Батарея №3",
-    "c8:47:80:3c:d5:b4": "Батарея №1",
-    "c8:47:80:1c:9c:77": "Батарея №2",
-    "c8:47:80:3f:4e:42": "Батарея №3",
-}
 
 
-def human_bat_name(bat: dict) -> str:
-  raw_name = str(bat.get("name", "")).strip()
-  mac = str(bat.get("mac", "")).strip().lower()
-  if raw_name in BATTERY_LABELS:
-    return BATTERY_LABELS[raw_name]
-  if mac in BATTERY_LABELS:
-    return BATTERY_LABELS[mac]
-  if raw_name.upper().startswith("BAT#"):
-    suffix = raw_name.split("#", 1)[1].strip()
-    return f"Батарея №{suffix}" if suffix else "Батарея"
-  return raw_name or "Батарея"
-
-
-def prettify_alert_text(alert: str) -> str:
-  text = alert.strip()
-  for k, v in BATTERY_LABELS.items():
-    text = text.replace(k, v)
-  return text
-
-
-def escape_html(text: str) -> str:
-  return (
-      str(text)
-      .replace("&", "&amp;")
-      .replace("<", "&lt;")
-      .replace(">", "&gt;")
-  )
-
-
-def send_tg_message(chat_id: str, text: str, parse_mode: str | None = "HTML"):
-  keyboard = {
-      "keyboard": [
-          [{"text": "Повний статус"}, {"text": "Система 24V"}],
-          [{"text": "Система 12V"}, {"text": "IP Веб-панелі"}],
-      ],
-      "resize_keyboard": True,
-      "one_time_keyboard": False,
-  }
-  payload = {
-      "chat_id": chat_id,
-      "text": text,
-      "reply_markup": keyboard,
-  }
-  if parse_mode:
-    payload["parse_mode"] = parse_mode
-
-  try:
-    resp = requests.post(f"{TG_API_URL}/sendMessage", json=payload, timeout=10)
-    if resp.status_code != 200 and parse_mode:
-      fallback_payload = dict(payload)
-      fallback_payload.pop("parse_mode", None)
-      requests.post(
-          f"{TG_API_URL}/sendMessage", json=fallback_payload, timeout=10
-      )
-  except Exception as exc:
-    print(f"[TG] Помилка відправки у {chat_id}: {exc}")
-
-
-def broadcast_tg_message(text: str, parse_mode: str | None = "HTML"):
-  for cid in ALLOWED_CHAT_IDS:
-    send_tg_message(cid, text, parse_mode=parse_mode)
-
-
-def format_age(ts: float | None) -> str:
-  if not ts:
-    return "невідомо"
-  diff = max(0, int(time.time() - ts))
-  if diff < 60:
-    return f"{diff} с тому"
-  mins = diff // 60
-  secs = diff % 60
-  return f"{mins} хв {secs} с тому"
-
-
-def format_battery(bat: dict) -> str:
-  title = escape_html(human_bat_name(bat))
-  updated_str = escape_html(format_age(bat.get("_updated_ts")))
-
-  if not bat.get("has_data"):
-    return (
-        f"🔋 <b>{title}</b>\n"
-        f"• <b>Заряд:</b> <b>—</b>\n"
-        f"• Напруга: —\n"
-        f"• Струм: —\n"
-        f"• Залишок: —\n"
-        f"• Оновлено: <i>{updated_str}</i>"
+def get_main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(BTN_STATUS), KeyboardButton(BTN_RESET)]],
+        resize_keyboard=True,
     )
 
-  soc = int(bat.get("soc", 0))
-  voltage = float(bat.get("voltage", 0.0))
-  current = float(bat.get("current", 0.0))
-  rem_ah = float(bat.get("rem_ah", 0.0))
-  full_ah = float(bat.get("full_ah", 105.0))
 
-  return (
-      f"🔋 <b>{title}</b>\n"
-      f"• <b>Заряд: {soc}%</b>\n"
-      f"• Напруга: {voltage:.2f} В\n"
-      f"• Струм: {current:.2f} А\n"
-      f"• Залишок: {rem_ah:.1f} / {full_ah:.0f} Аг\n"
-      f"• Оновлено: <i>{updated_str}</i>"
-  )
+def get_reset_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Так, скинути", callback_data="confirm_reset"),
+                InlineKeyboardButton("❌ Скасувати", callback_data="cancel_reset"),
+            ]
+        ]
+    )
 
 
-def get_ordered_batteries() -> list[dict]:
-  order = {
-      "Батарея №1": 0,
-      "Батарея №2": 1,
-      "Батарея №3": 2,
-  }
-  items = list(batteries_cache.values())
-  items.sort(key=lambda b: order.get(human_bat_name(b), 99))
-  return items
+def parse_chat_id(raw: str) -> int | None:
+    raw = raw.strip()
+    return int(raw) if raw and raw.lstrip("-").isdigit() else None
 
 
-def build_reply(command_text: str) -> str:
-  text = (command_text or "").strip().lower()
-
-  with state_lock:
-    ip = latest_meta.get("ip")
-    received_at = latest_meta.get("received_at")
-    received_ts = latest_meta.get("received_ts")
-    bats = [dict(b) for b in get_ordered_batteries()]
-
-  if not bats and not ip:
-    if "ip" in text:
-      return "Дані з ESP32 ще не надходили (IP невідомий)."
-    return "Дані з ESP32 Redodo ще не надходили."
-
-  if "ip" in text:
-    ip_safe = escape_html(ip or "невідомо")
-    return f"🌐 <b>Веб-панель ESP32:</b> <code>http://{ip_safe}</code>"
-
-  if "24v" in text:
-    age_safe = escape_html(format_age(received_ts))
-    out = f"⚡ <b>Система 24V (Паралель)</b> · <i>{age_safe}</i>\n\n"
-    if len(bats) > 0:
-      out += format_battery(bats[0]) + "\n\n"
-    if len(bats) > 1:
-      out += format_battery(bats[1]) + "\n"
-    return out.strip()
-
-  if "12v" in text:
-    age_safe = escape_html(format_age(received_ts))
-    out = f"🔌 <b>Система 12V</b> · <i>{age_safe}</i>\n\n"
-    if len(bats) > 2:
-      out += format_battery(bats[2]) + "\n"
-    return out.strip()
-
-  upd_safe = escape_html(received_at or "—")
-  age_safe = escape_html(format_age(received_ts))
-  ip_safe = escape_html(ip or "невідомо")
-  out = (
-      f"📊 <b>Загальний стан Redodo</b>\n"
-      f"<i>Оновлено: {upd_safe} ({age_safe})</i>\n"
-      f"IP: <code>{ip_safe}</code>\n\n"
-  )
-  for bat in bats:
-    out += format_battery(bat) + "\n\n"
-  return out.strip()
+def get_extra_env_ids() -> list[int]:
+    ids = []
+    for part in EXTRA_CHAT_IDS_ENV.split(","):
+        cid = parse_chat_id(part)
+        if cid is not None:
+            ids.append(cid)
+    return ids
 
 
-@app.get("/")
-def health():
-  with state_lock:
-    has_state = bool(batteries_cache or latest_meta.get("ip"))
-    return jsonify({
-        "ok": True,
-        "has_state": has_state,
-        "ip": latest_meta.get("ip"),
-        "received_at": latest_meta.get("received_at"),
-        "batteries_count": len(batteries_cache),
-        "allowed_chats_count": len(ALLOWED_CHAT_IDS),
-    })
+def load_local_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
 
 
-@app.post("/redodo/update")
-def redodo_update():
-  data = request.get_json(silent=True) or {}
-  incoming_key = data.get("key")
-  if incoming_key != REDODO_KEY:
-    print(f"[AUTH] 401 unauthorized, отримано key={incoming_key!r}")
-    return jsonify({"ok": False, "error": "unauthorized"}), 401
-
-  now_ts = time.time()
-  now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-  alert_to_send = ""
-
-  with state_lock:
-    if data.get("ip"):
-      latest_meta["ip"] = data.get("ip")
-    if data.get("ssid"):
-      latest_meta["ssid"] = data.get("ssid")
-    latest_meta["received_at"] = now_str
-    latest_meta["received_ts"] = now_ts
-
-    for bat in data.get("batteries", []):
-      key_id = bat.get("mac") or bat.get("name")
-      if not key_id:
-        continue
-
-      prev = batteries_cache.get(key_id, {})
-      merged = dict(prev)
-      merged.update(bat)
-
-      if bool(bat.get("has_data")):
-        merged["has_data"] = True
-        merged["_updated_ts"] = now_ts
-      elif prev.get("has_data"):
-        merged["has_data"] = True
-        merged["_stale_error"] = True
-      else:
-        merged["has_data"] = False
-
-      batteries_cache[key_id] = merged
-
-    alert = prettify_alert_text(data.get("alert") or "")
-    if alert:
-      alert_to_send = f"⚠️ <b>{escape_html(alert)}</b>"
-
-  if alert_to_send:
-    threading.Thread(
-        target=broadcast_tg_message,
-        args=(alert_to_send, "HTML"),
-        daemon=True,
-    ).start()
-
-  return jsonify({"ok": True})
+def save_local_state(state: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def telegram_polling_loop():
-  global last_offset
-  print("[TG POLL] Потік опитування Telegram запущено")
-  while True:
+def resolve_admin_chat_id(fallback_chat_id: int | None = None) -> int | None:
+    env_admin = parse_chat_id(ADMIN_CHAT_ID_ENV)
+    if env_admin is not None:
+        return env_admin
+
+    local = load_local_state()
+    meta = local.get("_meta") if isinstance(local.get("_meta"), dict) else {}
+    saved_admin = meta.get("admin_chat_id") or meta.get("chat_id")
+    if isinstance(saved_admin, int):
+        return saved_admin
+
+    return fallback_chat_id
+
+
+async def load_persistent_state(bot: Bot, fallback_chat_id: int | None = None) -> tuple[dict, int | None]:
+    admin_id = resolve_admin_chat_id(fallback_chat_id)
+    local = load_local_state()
+    if local:
+        return local, admin_id
+
+    if admin_id is not None:
+        try:
+            chat = await bot.get_chat(admin_id)
+            pinned = getattr(chat, "pinned_message", None)
+            if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
+                raw_json = pinned.text[len(STATE_HEADER):].strip()
+                data = json.loads(raw_json)
+                if isinstance(data, dict):
+                    save_local_state(data)
+                    return data, admin_id
+        except Exception as e:
+            print(f"Не вдалося прочитати стан із закріпленого повідомлення: {e}")
+
+    return {}, admin_id
+
+
+async def save_persistent_state(bot: Bot, admin_chat_id: int, state: dict) -> None:
+    save_local_state(state)
+    payload = f"{STATE_HEADER}\n{json.dumps(state, ensure_ascii=False)}"
+
     try:
-      resp = requests.get(
-          f"{TG_API_URL}/getUpdates",
-          params={"offset": last_offset + 1, "timeout": 20},
-          timeout=25,
-      )
-      if resp.status_code == 200:
-        data = resp.json()
-        for upd in data.get("result", []):
-          last_offset = upd["update_id"]
-          msg = upd.get("message") or {}
-          chat_id = str((msg.get("chat") or {}).get("id", ""))
-          text = msg.get("text", "")
-          if chat_id in ALLOWED_CHAT_IDS and text:
-            reply = build_reply(text)
-            send_tg_message(chat_id, reply, "HTML")
-      else:
-        print(f"[TG POLL] HTTP {resp.status_code}: {resp.text}")
-    except Exception as exc:
-      print(f"[TG POLL] {exc}")
-    time.sleep(2)
+        chat = await bot.get_chat(admin_chat_id)
+        pinned = getattr(chat, "pinned_message", None)
+        if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
+            if pinned.text != payload:
+                await bot.edit_message_text(
+                    chat_id=admin_chat_id,
+                    message_id=pinned.message_id,
+                    text=payload,
+                )
+            return
+
+        sent = await bot.send_message(chat_id=admin_chat_id, text=payload)
+        await bot.pin_chat_message(
+            chat_id=admin_chat_id,
+            message_id=sent.message_id,
+            disable_notification=True,
+        )
+    except Exception as e:
+        print(f"Не вдалося зберегти стан у закріплене повідомлення: {e}")
 
 
-def ensure_polling_started():
-  global polling_started
-  with polling_lock:
-    if not polling_started:
-      threading.Thread(target=telegram_polling_loop, daemon=True).start()
-      polling_started = True
+def get_all_recipients(state: dict, admin_chat_id: int) -> list[int]:
+    meta = state.get("_meta") if isinstance(state.get("_meta"), dict) else {}
+    subs = meta.get("subscribers") if isinstance(meta.get("subscribers"), list) else []
+    recipients = {admin_chat_id}
+    for cid in subs:
+        if isinstance(cid, int):
+            recipients.add(cid)
+    for cid in get_extra_env_ids():
+        recipients.add(cid)
+    return list(recipients)
 
 
-ensure_polling_started()
+def format_duration(seconds: float) -> str:
+    total_seconds = max(0, int(seconds))
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours} год {minutes:02d} хв"
+    if minutes > 0:
+        return f"{minutes} хв {secs:02d} сек"
+    return f"{secs} сек"
+
+
+def format_dt(iso_str: str | None) -> str:
+    if not iso_str:
+        return "немає даних"
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        return dt.strftime("%d.%m %H:%M:%S")
+    except ValueError:
+        return iso_str
+
+
+def format_client_name(client: str) -> str:
+    cleaned = re.sub(r"\s*\bбойлер\b\s*", " ", client, flags=re.IGNORECASE).strip()
+    return cleaned or client
+
+
+def parse_keenetic_message(text: str, fallback_dt: datetime):
+    client = None
+    status = None
+
+    ua_match = re.search(
+        r"[«\"']([^»\"']+)[»\"'].*?\b(підключено|відключено)\b",
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if ua_match:
+        client = ua_match.group(1).strip()
+        raw_status = ua_match.group(2).lower()
+        status = "connected" if raw_status == "підключено" else "disconnected"
+
+    if not client or not status:
+        en_match = re.search(
+            r"Network client\s+['\"]([^'\"]+)['\"].*?\b(connected|disconnected)\b",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if en_match:
+            client = en_match.group(1).strip()
+            status = en_match.group(2).lower()
+
+    if not client or not status:
+        return None
+
+    time_match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", text)
+    date_match = re.search(
+        r"\b(\d{1,2})\s+(січня|лютого|березня|квітня|травня|червня|липня|серпня|вересня|жовтня|листопада|грудня)\b",
+        text,
+        re.IGNORECASE,
+    )
+
+    event_dt = fallback_dt
+    if date_match:
+        day = int(date_match.group(1))
+        month = UA_MONTHS[date_match.group(2).lower()]
+        year = fallback_dt.year
+        if fallback_dt.month == 12 and month == 1:
+            year += 1
+        elif fallback_dt.month == 1 and month == 12:
+            year -= 1
+        try:
+            event_dt = event_dt.replace(year=year, month=month, day=day)
+        except ValueError:
+            pass
+
+    if time_match:
+        hh = int(time_match.group(1))
+        mm = int(time_match.group(2))
+        ss = int(time_match.group(3)) if time_match.group(3) else 0
+        candidate = event_dt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        if not date_match and candidate > fallback_dt:
+            candidate -= timedelta(days=1)
+        event_dt = candidate
+
+    return client, status, event_dt
+
+
+def build_status_text(state: dict) -> str:
+    clients = {k: v for k, v in state.items() if k != "_meta" and isinstance(v, dict)}
+    if not clients:
+        return "Поки що немає збережених даних про клієнтів."
+
+    now_local = datetime.now(KYIV_TZ).replace(tzinfo=None)
+    blocks = ["📊 *Поточний стан:*"]
+
+    for client, info in clients.items():
+        current_status = info.get("last_status", "unknown")
+        last_change = info.get("last_change")
+        outage_count = int(info.get("outage_count", 0))
+        total_disc_sec = float(info.get("total_disconnected_seconds", 0.0))
+
+        if current_status == "connected":
+            badge = "🟢 Підключено"
+        elif current_status == "disconnected":
+            badge = "🔴 Відключено"
+        else:
+            badge = f"⚪ Невідомо (`{current_status}`)"
+
+        display_name = format_client_name(client)
+        lines = [
+            f"\n{badge}",
+            f"📌 *{display_name}*",
+            f"🕒 Остання зміна: `{format_dt(last_change)}`",
+            f"🔢 Відключень зафіксовано: *{outage_count}*",
+            f"⏳ Накопичено без зв'язку: *{format_duration(total_disc_sec)}*",
+        ]
+
+        if current_status == "disconnected" and info.get("last_disconnected"):
+            disc_dt = datetime.fromisoformat(info["last_disconnected"])
+            active_outage = (now_local - disc_dt).total_seconds()
+            if active_outage >= 0:
+                lines.append(f"⏱ Триває зараз: *{format_duration(active_outage)}*")
+
+        blocks.append("\n".join(lines))
+
+    return "\n".join(blocks)
+
+
+async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fallback_dt: datetime):
+    parsed = parse_keenetic_message(text, fallback_dt)
+    if not parsed:
+        return False, "Не вдалося розпізнати формат повідомлення Keenetic."
+
+    state, admin_chat_id = await load_persistent_state(bot, source_chat_id)
+    if admin_chat_id is None:
+        return False, "Невідомий головний chat_id. Спочатку напиши /start у групі."
+
+    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+    meta["admin_chat_id"] = admin_chat_id
+    state["_meta"] = meta
+
+    client, status, event_dt = parsed
+    client_state = state.get(client, {}) if isinstance(state.get(client), dict) else {}
+    outage_count = int(client_state.get("outage_count", 0))
+    total_disc_sec = float(client_state.get("total_disconnected_seconds", 0.0))
+
+    duration_line = ""
+    if status == "connected":
+        last_disc = client_state.get("last_disconnected")
+        if last_disc:
+            prev_dt = datetime.fromisoformat(last_disc)
+            diff = (event_dt - prev_dt).total_seconds()
+            if diff >= 0:
+                duration_line = f"\n⏱ Не було: *{format_duration(diff)}*"
+                if client_state.get("last_status") == "disconnected":
+                    outage_count += 1
+                    total_disc_sec += diff
+        client_state["last_connected"] = event_dt.isoformat()
+        status_label = "🟢 Підключено"
+    else:
+        last_conn = client_state.get("last_connected")
+        if last_conn:
+            prev_dt = datetime.fromisoformat(last_conn)
+            diff = (event_dt - prev_dt).total_seconds()
+            if diff >= 0:
+                duration_line = f"\n⏱ Було підключено: *{format_duration(diff)}*"
+        client_state["last_disconnected"] = event_dt.isoformat()
+        status_label = "🔴 Відключено"
+
+    client_state["last_status"] = status
+    client_state["last_change"] = event_dt.isoformat()
+    client_state["outage_count"] = outage_count
+    client_state["total_disconnected_seconds"] = total_disc_sec
+
+    state[client] = client_state
+    await save_persistent_state(bot, admin_chat_id, state)
+
+    display_name = format_client_name(client)
+    reply = (
+        f"{status_label}\n"
+        f"📌 *{display_name}*\n"
+        f"🕒 Час: `{event_dt.strftime('%d.%m %H:%M:%S')}`"
+        f"{duration_line}"
+    )
+
+    for recipient_id in get_all_recipients(state, admin_chat_id):
+        try:
+            await bot.send_message(
+                chat_id=recipient_id,
+                text=reply,
+                parse_mode="Markdown",
+                reply_markup=get_main_keyboard(),
+            )
+        except Exception as e:
+            print(f"Не вдалося надіслати сповіщення в чат {recipient_id}: {e}")
+
+    return True, "OK"
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    state, admin_chat_id = await load_persistent_state(context.bot, msg.chat_id)
+    if admin_chat_id is None:
+        admin_chat_id = msg.chat_id
+
+    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+    meta["admin_chat_id"] = admin_chat_id
+    subs = meta.get("subscribers") if isinstance(meta.get("subscribers"), list) else []
+
+    if msg.chat_id != admin_chat_id and msg.chat_id not in subs:
+        subs.append(msg.chat_id)
+    meta["subscribers"] = subs
+    state["_meta"] = meta
+
+    await save_persistent_state(context.bot, admin_chat_id, state)
+
+    status_text = build_status_text(state)
+    await msg.reply_text(
+        f"✅ Сповіщення підключено для цього чату.\n\n{status_text}",
+        parse_mode="Markdown",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    state, admin_chat_id = await load_persistent_state(context.bot, msg.chat_id)
+    if admin_chat_id is None:
+        return
+
+    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+    subs = meta.get("subscribers") if isinstance(meta.get("subscribers"), list) else []
+    if msg.chat_id in subs:
+        subs.remove(msg.chat_id)
+        meta["subscribers"] = subs
+        state["_meta"] = meta
+        await save_persistent_state(context.bot, admin_chat_id, state)
+
+    await msg.reply_text("🔕 Сповіщення для цього чату вимкнено. Щоб увімкнути знову — /start.")
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    state, admin_chat_id = await load_persistent_state(context.bot, msg.chat_id)
+    if admin_chat_id is not None:
+        meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+        if meta.get("admin_chat_id") != admin_chat_id:
+            meta["admin_chat_id"] = admin_chat_id
+            state["_meta"] = meta
+            await save_persistent_state(context.bot, admin_chat_id, state)
+
+    await msg.reply_text(
+        build_status_text(state),
+        parse_mode="Markdown",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    await msg.reply_text(
+        "⚠️ Скинути лічильник відключень і накопичений час без світла?\n"
+        "*(Поточний статус підключення збережеться)*",
+        parse_mode="Markdown",
+        reply_markup=get_reset_confirm_keyboard(),
+    )
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    await query.answer()
+
+    if query.data == "cancel_reset":
+        await query.edit_message_text("❎ Скидання статистики скасовано.")
+        return
+
+    if query.data == "confirm_reset":
+        chat_id = query.message.chat_id
+        state, admin_chat_id = await load_persistent_state(context.bot, chat_id)
+        if admin_chat_id is None:
+            admin_chat_id = chat_id
+
+        for key, info in state.items():
+            if key != "_meta" and isinstance(info, dict):
+                info["outage_count"] = 0
+                info["total_disconnected_seconds"] = 0.0
+
+        await save_persistent_state(context.bot, admin_chat_id, state)
+        await query.edit_message_text("🔄 Статистику відключень обнулено.")
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return
+
+    text = msg.text.strip()
+    if text == BTN_STATUS:
+        await status_command(update, context)
+        return
+    if text == BTN_RESET:
+        await reset_command(update, context)
+        return
+
+    source_dt = (
+        msg.forward_origin.date
+        if getattr(msg, "forward_origin", None) and getattr(msg.forward_origin, "date", None)
+        else msg.date
+    )
+    local_dt = (
+        source_dt.astimezone(KYIV_TZ).replace(tzinfo=None)
+        if source_dt
+        else datetime.now(KYIV_TZ).replace(tzinfo=None)
+    )
+
+    ok, err_text = await process_event_text(context.bot, text, msg.chat_id, local_dt)
+    if not ok:
+        await msg.reply_text(err_text, reply_markup=get_main_keyboard())
+
+
+def _http_response(status_code: int, body: str, content_type: str = "text/plain; charset=utf-8") -> bytes:
+    reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found"}.get(status_code, "OK")
+    raw = body.encode("utf-8")
+    return (
+        f"HTTP/1.1 {status_code} {reason}\r\n"
+        f"Content-Type: {content_type}\r\n"
+        f"Content-Length: {len(raw)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + raw
+
+
+async def _serve_http(app):
+    webhook_path = f"/{BOT_TOKEN}"
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            req_line = await asyncio.wait_for(reader.readline(), timeout=10)
+            if not req_line:
+                return
+            parts = req_line.decode("latin-1", errors="ignore").strip().split()
+            method = parts[0] if len(parts) >= 1 else "GET"
+            path = parts[1].split("?", 1)[0] if len(parts) >= 2 else "/"
+
+            headers = {}
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=10)
+                if not line or line == b"\r\n":
+                    break
+                decoded = line.decode("latin-1", errors="ignore")
+                if ":" in decoded:
+                    k, v = decoded.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            content_len = int(headers.get("content-length", "0") or "0")
+            body_bytes = b""
+            if content_len > 0:
+                body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=15)
+
+            if path == webhook_path and method == "POST":
+                data = json.loads(body_bytes.decode("utf-8"))
+                update = Update.de_json(data, app.bot)
+                await app.update_queue.put(update)
+                writer.write(_http_response(200, "OK"))
+            elif path == "/event" and method == "POST":
+                if EVENT_SECRET and headers.get("x-event-secret", "") != EVENT_SECRET:
+                    writer.write(_http_response(401, "Unauthorized"))
+                else:
+                    payload = json.loads(body_bytes.decode("utf-8"))
+                    text = (payload.get("text") or "").strip()
+                    if not text:
+                        writer.write(_http_response(400, "Missing text"))
+                    else:
+                        ts_raw = payload.get("timestamp")
+                        if ts_raw:
+                            dt = datetime.fromisoformat(ts_raw).astimezone(KYIV_TZ).replace(tzinfo=None)
+                        else:
+                            dt = datetime.now(KYIV_TZ).replace(tzinfo=None)
+                        ok, msg_res = await process_event_text(app.bot, text, None, dt)
+                        code = 200 if ok else 400
+                        writer.write(_http_response(code, msg_res))
+            else:
+                writer.write(_http_response(200, "OK"))
+
+            await writer.drain()
+        except Exception as e:
+            print(f"HTTP помилка: {e}")
+            try:
+                writer.write(_http_response(200, "OK"))
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(handle_conn, "0.0.0.0", PORT)
+    print(f"Сервер запущено на порту {PORT}")
+    async with server:
+        await server.serve_forever()
+
+
+async def run_app():
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("stop", stop_command))
+    app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("reset", reset_command))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
+
+    webhook_path = f"/{BOT_TOKEN}"
+    full_webhook_url = f"{WEBHOOK_URL.rstrip('/')}{webhook_path}"
+
+    await app.initialize()
+    await app.start()
+    await app.bot.set_webhook(url=full_webhook_url)
+    try:
+        await _serve_http(app)
+    finally:
+        await app.stop()
+        await app.shutdown()
+
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задано змінну оточення BOT_TOKEN")
+    if not WEBHOOK_URL:
+        raise RuntimeError("Не задано змінну оточення WEBHOOK_URL")
+    asyncio.run(run_app())
+
 
 if __name__ == "__main__":
-  app.run(host="0.0.0.0", port=PORT, use_reloader=False)
+    main()
