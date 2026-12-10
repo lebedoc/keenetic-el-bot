@@ -1,7 +1,9 @@
 import asyncio
+import html
 import json
 import os
 import re
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from telegram import (
     Bot,
@@ -26,6 +28,9 @@ PORT = int(os.getenv("PORT", "10000"))
 EVENT_SECRET = os.getenv("EVENT_SECRET", "").strip()
 ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
 EXTRA_CHAT_IDS_ENV = os.getenv("EXTRA_CHAT_IDS", "").strip()
+SCHEDULE_CHANNEL_URL = os.getenv("SCHEDULE_CHANNEL_URL", "https://t.me/s/electronewsboryspil").strip()
+TARGET_GROUP = "5.2"
+SYNC_INTERVAL_SECONDS = int(os.getenv("SYNC_INTERVAL_SECONDS", "900"))  # 15 хв
 
 STATE_FILE = "state.json"
 KYIV_TZ = timezone(timedelta(hours=2))
@@ -33,6 +38,7 @@ STATE_HEADER = "⚙️ STATE_DB (не видаляти):"
 
 BTN_STATUS = "📊 Статус"
 BTN_RESET = "🔄 Скинути статистику"
+BTN_SYNC = "📅 Оновити графік"
 
 UA_MONTHS = {
     "січня": 1,
@@ -52,7 +58,10 @@ UA_MONTHS = {
 
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[KeyboardButton(BTN_STATUS), KeyboardButton(BTN_RESET)]],
+        [
+            [KeyboardButton(BTN_STATUS), KeyboardButton(BTN_SYNC)],
+            [KeyboardButton(BTN_RESET)],
+        ],
         resize_keyboard=True,
     )
 
@@ -198,6 +207,192 @@ def format_client_name(client: str) -> str:
     return cleaned or client
 
 
+# --- Парсинг графіка @electronewsboryspil для групи 5.2 ---
+
+def _time_to_minutes(hhmm: str) -> int:
+    hh, mm = map(int, hhmm.split(":"))
+    return hh * 60 + mm
+
+
+def _minutes_to_hhmm(mins: int) -> str:
+    if mins >= 1440:
+        return "24:00"
+    hh, mm = divmod(mins, 60)
+    return f"{hh:02d}:{mm:02d}"
+
+
+def parse_electronews_schedule(text: str, target_group: str = TARGET_GROUP, now_dt: datetime | None = None) -> dict | None:
+    if "Групи 5.1 і 5.2" not in text and "Розклад відключень" not in text:
+        return None
+
+    now_dt = now_dt or datetime.now(KYIV_TZ).replace(tzinfo=None)
+
+    # Дата прогнозу: "Прогноз на 10 грудня"
+    sched_date = now_dt.strftime("%Y-%m-%d")
+    date_match = re.search(
+        r"Прогноз на\s+(\d{1,2})\s+(січня|лютого|березня|квітня|травня|червня|липня|серпня|вересня|жовтня|листопада|грудня)",
+        text,
+        re.IGNORECASE,
+    )
+    if date_match:
+        day = int(date_match.group(1))
+        month = UA_MONTHS[date_match.group(2).lower()]
+        year = now_dt.year
+        if now_dt.month == 12 and month == 1:
+            year += 1
+        elif now_dt.month == 1 and month == 12:
+            year -= 1
+        try:
+            sched_date = datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    as_of_match = re.search(r"станом на\s+([0-2]?\d:[0-5]\d)", text, re.IGNORECASE)
+    as_of = as_of_match.group(1) if as_of_match else ""
+
+    # Витягуємо блок "Групи 5.1 і 5.2" до наступного заголовка "Групи ..." або порожнього абзацу
+    block_match = re.search(
+        r"Групи\s+5\.1\s+і\s+5\.2\s*\n(.*?)(?:\n\s*\n|\nГрупи\s+\d|\Z)",
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not block_match:
+        return None
+
+    block = block_match.group(1)
+    events = []  # list of (minutes, "off" | "on")
+
+    for raw_line in block.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # Перевіряємо вказівку конкретної групи в дужках, наприклад (5.1) або (5.2)
+        grp_match = re.search(r"\((\d\.\d)\)", line)
+        if grp_match and grp_match.group(1) != target_group:
+            continue
+
+        t_match = re.search(r"([0-2]?\d:[0-5]\d)", line)
+        if not t_match:
+            continue
+
+        mins = _time_to_minutes(t_match.group(1))
+        low = line.lower()
+        if "відключення" in low or "⚫" in line:
+            events.append((mins, "off"))
+        elif "увімкнення" in low or "🟢" in line:
+            events.append((mins, "on"))
+
+    if not events:
+        return None
+
+    events.sort(key=lambda x: x[0])
+
+    # Формуємо інтервали відключень [start_min, end_min]
+    slots = []
+    off_start = None
+    for mins, kind in events:
+        if kind == "off":
+            if off_start is None:
+                off_start = mins
+        elif kind == "on":
+            if off_start is not None and mins > off_start:
+                slots.append([off_start, mins])
+                off_start = None
+
+    if off_start is not None and off_start < 1440:
+        slots.append([off_start, 1440])
+
+    return {
+        "group": target_group,
+        "date": sched_date,
+        "as_of": as_of,
+        "slots": slots,  # [[420, 660], [1020, 1440]]
+        "updated_at": now_dt.isoformat(),
+    }
+
+
+def fetch_latest_schedule_from_channel() -> dict | None:
+    req = urllib.request.Request(
+        SCHEDULE_CHANNEL_URL,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept-Language": "uk-UA,uk;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw_html = resp.read().decode("utf-8", errors="ignore")
+
+    # Витягуємо всі блоки повідомлень зі сторінки t.me/s/...
+    msg_blocks = re.findall(
+        r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
+        raw_html,
+        re.DOTALL,
+    )
+
+    now_dt = datetime.now(KYIV_TZ).replace(tzinfo=None)
+    # Ідемо з кінця (від найновіших постів до старіших)
+    for block in reversed(msg_blocks):
+        clean_text = re.sub(r"<br\s*/?>", "\n", block, flags=re.IGNORECASE)
+        clean_text = re.sub(r"<[^>]+>", "", clean_text)
+        clean_text = html.unescape(clean_text)
+
+        parsed = parse_electronews_schedule(clean_text, TARGET_GROUP, now_dt)
+        if parsed:
+            return parsed
+
+    return None
+
+
+def get_schedule_summary_lines(state: dict, ref_dt: datetime, is_connected: bool | None) -> list[str]:
+    sched = state.get("_schedule")
+    if not isinstance(sched, dict) or not sched.get("slots"):
+        return []
+
+    today_str = ref_dt.strftime("%Y-%m-%d")
+    sched_date = sched.get("date", "")
+    if sched_date and sched_date != today_str:
+        return [f"📅 Графік 5.2: застарів (був на {sched_date})"]
+
+    slots = sched["slots"]
+    now_mins = ref_dt.hour * 60 + ref_dt.minute
+    slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in slots)
+
+    # Перевіряємо, чи зараз за графіком вікно відключення
+    active_slot = None
+    for s, e in slots:
+        if s <= now_mins < e:
+            active_slot = (s, e)
+            break
+
+    lines = [f"🗓 Графік 5.2: `{slots_str}`"]
+
+    if active_slot is not None:
+        end_str = _minutes_to_hhmm(active_slot[1])
+        rem_sec = (active_slot[1] - now_mins) * 60 - ref_dt.second
+        if active_slot[1] >= 1440:
+            lines.append("⏭ Наступне вкл (5.2): *після 24:00 (очікується графік на завтра)*")
+        else:
+            lines.append(f"⏭ Наступне вкл (5.2): *{end_str}* (через {format_duration(rem_sec)})")
+    else:
+        next_start = None
+        for s, e in slots:
+            if s > now_mins:
+                next_start = s
+                break
+
+        if next_start is not None:
+            start_str = _minutes_to_hhmm(next_start)
+            rem_sec = (next_start - now_mins) * 60 - ref_dt.second
+            lines.append(f"⏭ Наступне викл (5.2): *{start_str}* (через {format_duration(rem_sec)})")
+        else:
+            lines.append("⏭ Наступне викл (5.2): *сьогодні більше не планується*")
+
+    return lines
+
+
+# --- Парсинг Keenetic ---
+
 def parse_keenetic_message(text: str, fallback_dt: datetime):
     client = None
     status = None
@@ -259,11 +454,14 @@ def parse_keenetic_message(text: str, fallback_dt: datetime):
 
 
 def build_status_text(state: dict) -> str:
-    clients = {k: v for k, v in state.items() if k != "_meta" and isinstance(v, dict)}
-    if not clients:
-        return "Поки що немає збережених даних про клієнтів."
-
+    clients = {k: v for k, v in state.items() if not k.startswith("_") and isinstance(v, dict)}
     now_local = datetime.now(KYIV_TZ).replace(tzinfo=None)
+
+    if not clients:
+        sched_lines = get_schedule_summary_lines(state, now_local, None)
+        extra = ("\n\n" + "\n".join(sched_lines)) if sched_lines else ""
+        return f"Поки що немає збережених даних про клієнтів.{extra}"
+
     blocks = ["📊 *Поточний стан:*"]
 
     for client, info in clients.items():
@@ -274,10 +472,13 @@ def build_status_text(state: dict) -> str:
 
         if current_status == "connected":
             badge = "🟢 Підключено"
+            is_conn = True
         elif current_status == "disconnected":
             badge = "🔴 Відключено"
+            is_conn = False
         else:
             badge = f"⚪ Невідомо (`{current_status}`)"
+            is_conn = None
 
         display_name = format_client_name(client)
         lines = [
@@ -294,12 +495,62 @@ def build_status_text(state: dict) -> str:
             if active_outage >= 0:
                 lines.append(f"⏱ Триває зараз: *{format_duration(active_outage)}*")
 
+        sched_lines = get_schedule_summary_lines(state, now_local, is_conn)
+        if sched_lines:
+            lines.extend(sched_lines)
+
         blocks.append("\n".join(lines))
 
     return "\n".join(blocks)
 
 
+async def sync_schedule_now(bot: Bot, fallback_chat_id: int | None = None) -> tuple[bool, str]:
+    state, admin_chat_id = await load_persistent_state(bot, fallback_chat_id)
+    if admin_chat_id is None:
+        return False, "Невідомий головний чат. Напиши /start у групі."
+
+    try:
+        parsed = await asyncio.to_thread(fetch_latest_schedule_from_channel)
+    except Exception as e:
+        return False, f"Помилка завантаження каналу: {e}"
+
+    if not parsed:
+        return False, "Не знайдено свіжого розкладу для групи 5.2 у каналі."
+
+    state["_schedule"] = parsed
+    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
+    meta["admin_chat_id"] = admin_chat_id
+    state["_meta"] = meta
+
+    await save_persistent_state(bot, admin_chat_id, state)
+
+    slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in parsed["slots"])
+    as_of_txt = f" (станом на {parsed['as_of']})" if parsed.get("as_of") else ""
+    return True, f"✅ Графік 5.2 на `{parsed['date']}`{as_of_txt} оновлено:\n🗓 `{slots_str}`"
+
+
+async def background_schedule_loop(bot: Bot):
+    await asyncio.sleep(10)
+    while True:
+        try:
+            ok, msg = await sync_schedule_now(bot)
+            print(f"[AutoSync] {ok}: {msg}")
+        except Exception as e:
+            print(f"[AutoSync] Помилка: {e}")
+        await asyncio.sleep(SYNC_INTERVAL_SECONDS)
+
+
 async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fallback_dt: datetime):
+    # Якщо в чат переслали сам пост із графіком — одразу збережемо його
+    sched_parsed = parse_electronews_schedule(text, TARGET_GROUP, fallback_dt)
+    if sched_parsed:
+        state, admin_chat_id = await load_persistent_state(bot, source_chat_id)
+        if admin_chat_id is not None:
+            state["_schedule"] = sched_parsed
+            await save_persistent_state(bot, admin_chat_id, state)
+            slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in sched_parsed["slots"])
+            return True, f"✅ Графік 5.2 збережено: {slots_str}"
+
     parsed = parse_keenetic_message(text, fallback_dt)
     if not parsed:
         return False, "Не вдалося розпізнати формат повідомлення Keenetic."
@@ -330,6 +581,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
                     total_disc_sec += diff
         client_state["last_connected"] = event_dt.isoformat()
         status_label = "🟢 Підключено"
+        is_conn = True
     else:
         last_conn = client_state.get("last_connected")
         if last_conn:
@@ -339,6 +591,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
                 duration_line = f"\n⏱ Було підключено: *{format_duration(diff)}*"
         client_state["last_disconnected"] = event_dt.isoformat()
         status_label = "🔴 Відключено"
+        is_conn = False
 
     client_state["last_status"] = status
     client_state["last_change"] = event_dt.isoformat()
@@ -349,11 +602,15 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
     await save_persistent_state(bot, admin_chat_id, state)
 
     display_name = format_client_name(client)
+    sched_lines = get_schedule_summary_lines(state, event_dt, is_conn)
+    sched_block = ("\n" + "\n".join(sched_lines)) if sched_lines else ""
+
     reply = (
         f"{status_label}\n"
         f"📌 *{display_name}*\n"
         f"🕒 Час: `{event_dt.strftime('%d.%m %H:%M:%S')}`"
         f"{duration_line}"
+        f"{sched_block}"
     )
 
     for recipient_id in get_all_recipients(state, admin_chat_id):
@@ -438,6 +695,15 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    _, res_text = await sync_schedule_now(context.bot, msg.chat_id)
+    await msg.reply_text(res_text, parse_mode="Markdown", reply_markup=get_main_keyboard())
+
+
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg:
@@ -469,7 +735,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             admin_chat_id = chat_id
 
         for key, info in state.items():
-            if key != "_meta" and isinstance(info, dict):
+            if not key.startswith("_") and isinstance(info, dict):
                 info["outage_count"] = 0
                 info["total_disconnected_seconds"] = 0.0
 
@@ -486,6 +752,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == BTN_STATUS:
         await status_command(update, context)
         return
+    if text == BTN_SYNC:
+        await sync_command(update, context)
+        return
     if text == BTN_RESET:
         await reset_command(update, context)
         return
@@ -501,9 +770,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else datetime.now(KYIV_TZ).replace(tzinfo=None)
     )
 
-    ok, err_text = await process_event_text(context.bot, text, msg.chat_id, local_dt)
-    if not ok:
-        await msg.reply_text(err_text, reply_markup=get_main_keyboard())
+    ok, res_text = await process_event_text(context.bot, text, msg.chat_id, local_dt)
+    if not ok or res_text != "OK":
+        await msg.reply_text(res_text, reply_markup=get_main_keyboard())
 
 
 def _http_response(status_code: int, body: str, content_type: str = "text/plain; charset=utf-8") -> bytes:
@@ -595,6 +864,7 @@ async def run_app():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("sync", sync_command))
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
@@ -605,9 +875,11 @@ async def run_app():
     await app.initialize()
     await app.start()
     await app.bot.set_webhook(url=full_webhook_url)
+    sync_task = asyncio.create_task(background_schedule_loop(app.bot))
     try:
         await _serve_http(app)
     finally:
+        sync_task.cancel()
         await app.stop()
         await app.shutdown()
 
