@@ -227,7 +227,6 @@ def parse_electronews_schedule(text: str, target_group: str = TARGET_GROUP, now_
 
     now_dt = now_dt or datetime.now(KYIV_TZ).replace(tzinfo=None)
 
-    # Дата прогнозу: "Прогноз на 10 грудня"
     sched_date = now_dt.strftime("%Y-%m-%d")
     date_match = re.search(
         r"Прогноз на\s+(\d{1,2})\s+(січня|лютого|березня|квітня|травня|червня|липня|серпня|вересня|жовтня|листопада|грудня)",
@@ -250,7 +249,6 @@ def parse_electronews_schedule(text: str, target_group: str = TARGET_GROUP, now_
     as_of_match = re.search(r"станом на\s+([0-2]?\d:[0-5]\d)", text, re.IGNORECASE)
     as_of = as_of_match.group(1) if as_of_match else ""
 
-    # Витягуємо блок "Групи 5.1 і 5.2" до наступного заголовка "Групи ..." або порожнього абзацу
     block_match = re.search(
         r"Групи\s+5\.1\s+і\s+5\.2\s*\n(.*?)(?:\n\s*\n|\nГрупи\s+\d|\Z)",
         text,
@@ -260,14 +258,13 @@ def parse_electronews_schedule(text: str, target_group: str = TARGET_GROUP, now_
         return None
 
     block = block_match.group(1)
-    events = []  # list of (minutes, "off" | "on")
+    events = []
 
     for raw_line in block.splitlines():
         line = raw_line.strip()
         if not line:
             continue
 
-        # Перевіряємо вказівку конкретної групи в дужках, наприклад (5.1) або (5.2)
         grp_match = re.search(r"\((\d\.\d)\)", line)
         if grp_match and grp_match.group(1) != target_group:
             continue
@@ -288,7 +285,6 @@ def parse_electronews_schedule(text: str, target_group: str = TARGET_GROUP, now_
 
     events.sort(key=lambda x: x[0])
 
-    # Формуємо інтервали відключень [start_min, end_min]
     slots = []
     off_start = None
     for mins, kind in events:
@@ -307,7 +303,7 @@ def parse_electronews_schedule(text: str, target_group: str = TARGET_GROUP, now_
         "group": target_group,
         "date": sched_date,
         "as_of": as_of,
-        "slots": slots,  # [[420, 660], [1020, 1440]]
+        "slots": slots,
         "updated_at": now_dt.isoformat(),
     }
 
@@ -323,7 +319,6 @@ def fetch_latest_schedule_from_channel() -> dict | None:
     with urllib.request.urlopen(req, timeout=15) as resp:
         raw_html = resp.read().decode("utf-8", errors="ignore")
 
-    # Витягуємо всі блоки повідомлень зі сторінки t.me/s/...
     msg_blocks = re.findall(
         r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
         raw_html,
@@ -331,7 +326,6 @@ def fetch_latest_schedule_from_channel() -> dict | None:
     )
 
     now_dt = datetime.now(KYIV_TZ).replace(tzinfo=None)
-    # Ідемо з кінця (від найновіших постів до старіших)
     for block in reversed(msg_blocks):
         clean_text = re.sub(r"<br\s*/?>", "\n", block, flags=re.IGNORECASE)
         clean_text = re.sub(r"<[^>]+>", "", clean_text)
@@ -352,20 +346,19 @@ def get_schedule_summary_lines(state: dict, ref_dt: datetime, is_connected: bool
     today_str = ref_dt.strftime("%Y-%m-%d")
     sched_date = sched.get("date", "")
     if sched_date and sched_date != today_str:
-        return [f"📅 Графік 5.2: застарів (був на {sched_date})"]
+        return [f"**📅 Графік 5.2: застарів (був на {sched_date})**"]
 
     slots = sched["slots"]
     now_mins = ref_dt.hour * 60 + ref_dt.minute
     slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in slots)
 
-    # Перевіряємо, чи зараз за графіком вікно відключення
     active_slot = None
     for s, e in slots:
         if s <= now_mins < e:
             active_slot = (s, e)
             break
 
-    lines = [f"🗓 Графік 5.2: `{slots_str}`"]
+    lines = [f"**🗓 Графік 5.2: {slots_str}**"]
 
     if active_slot is not None:
         end_str = _minutes_to_hhmm(active_slot[1])
@@ -467,7 +460,6 @@ def build_status_text(state: dict) -> str:
     for client, info in clients.items():
         current_status = info.get("last_status", "unknown")
         last_change = info.get("last_change")
-        outage_count = int(info.get("outage_count", 0))
         total_disc_sec = float(info.get("total_disconnected_seconds", 0.0))
 
         if current_status == "connected":
@@ -485,7 +477,6 @@ def build_status_text(state: dict) -> str:
             f"\n{badge}",
             f"📌 *{display_name}*",
             f"🕒 Остання зміна: `{format_dt(last_change)}`",
-            f"🔢 Відключень зафіксовано: *{outage_count}*",
             f"⏳ Накопичено без зв'язку: *{format_duration(total_disc_sec)}*",
         ]
 
@@ -526,7 +517,7 @@ async def sync_schedule_now(bot: Bot, fallback_chat_id: int | None = None) -> tu
 
     slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in parsed["slots"])
     as_of_txt = f" (станом на {parsed['as_of']})" if parsed.get("as_of") else ""
-    return True, f"✅ Графік 5.2 на `{parsed['date']}`{as_of_txt} оновлено:\n🗓 `{slots_str}`"
+    return True, f"✅ Графік 5.2 на `{parsed['date']}`{as_of_txt} оновлено:\n**🗓 Графік 5.2: {slots_str}**"
 
 
 async def background_schedule_loop(bot: Bot):
@@ -541,7 +532,6 @@ async def background_schedule_loop(bot: Bot):
 
 
 async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fallback_dt: datetime):
-    # Якщо в чат переслали сам пост із графіком — одразу збережемо його
     sched_parsed = parse_electronews_schedule(text, TARGET_GROUP, fallback_dt)
     if sched_parsed:
         state, admin_chat_id = await load_persistent_state(bot, source_chat_id)
@@ -549,7 +539,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
             state["_schedule"] = sched_parsed
             await save_persistent_state(bot, admin_chat_id, state)
             slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in sched_parsed["slots"])
-            return True, f"✅ Графік 5.2 збережено: {slots_str}"
+            return True, f"✅ Графік 5.2 збережено: **{slots_str}**"
 
     parsed = parse_keenetic_message(text, fallback_dt)
     if not parsed:
@@ -710,7 +700,7 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await msg.reply_text(
-        "⚠️ Скинути лічильник відключень і накопичений час без світла?\n"
+        "⚠️ Скинути накопичений час без світла?\n"
         "*(Поточний статус підключення збережеться)*",
         parse_mode="Markdown",
         reply_markup=get_reset_confirm_keyboard(),
@@ -740,7 +730,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 info["total_disconnected_seconds"] = 0.0
 
         await save_persistent_state(context.bot, admin_chat_id, state)
-        await query.edit_message_text("🔄 Статистику відключень обнулено.")
+        await query.edit_message_text("🔄 Статистику обнулено.")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
