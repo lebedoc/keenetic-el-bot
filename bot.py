@@ -28,7 +28,6 @@ EXTRA_CHAT_IDS_ENV = os.getenv("EXTRA_CHAT_IDS", "").strip()
 SCHEDULE_CHANNEL_URL = os.getenv("SCHEDULE_CHANNEL_URL", "https://t.me/s/electronewsboryspil").strip()
 TARGET_GROUP = "5.2"
 SYNC_INTERVAL_SECONDS = int(os.getenv("SYNC_INTERVAL_SECONDS", "900"))  # 15 хв
-BATTERY_STALE_MINUTES = int(os.getenv("BATTERY_STALE_MINUTES", "30"))
 
 STATE_FILE = "state.json"
 KYIV_TZ = timezone(timedelta(hours=2))
@@ -131,20 +130,20 @@ async def save_persistent_state(bot: Bot, admin_chat_id: int, state: dict) -> No
     payload = f"{STATE_HEADER}\n{json.dumps(state, ensure_ascii=False)}"
 
     try:
-        chat = await bot.get_chat(admin_chat_id)
+        chat = await bot.get_chat(admin_id)
         pinned = getattr(chat, "pinned_message", None)
         if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
             if pinned.text != payload:
                 await bot.edit_message_text(
-                    chat_id=admin_chat_id,
+                    chat_id=admin_id,
                     message_id=pinned.message_id,
                     text=payload,
                 )
             return
 
-        sent = await bot.send_message(chat_id=admin_chat_id, text=payload)
+        sent = await bot.send_message(chat_id=admin_id, text=payload)
         await bot.pin_chat_message(
-            chat_id=admin_chat_id,
+            chat_id=admin_id,
             message_id=sent.message_id,
             disable_notification=True,
         )
@@ -188,91 +187,6 @@ def format_dt(iso_str: str | None) -> str:
 def format_client_name(client: str) -> str:
     cleaned = re.sub(r"\s*\bбойлер\b\s*", " ", client, flags=re.IGNORECASE).strip()
     return cleaned or client
-
-
-# --- Акумулятори 24В / 12В ---
-
-def _normalize_soc(val) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        num = round(float(val))
-    except (TypeError, ValueError):
-        return None
-    if 0 <= num <= 100:
-        return int(num)
-    return None
-
-
-def _parse_optional_local_dt(raw_ts) -> datetime | None:
-    if not raw_ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(raw_ts))
-        if dt.tzinfo is not None:
-            return dt.astimezone(KYIV_TZ).replace(tzinfo=None)
-        return dt
-    except ValueError:
-        return None
-
-
-async def update_battery_state(bot: Bot, payload: dict) -> tuple[bool, str]:
-    soc_24 = _normalize_soc(payload.get("24v_soc", payload.get("soc_24v")))
-    soc_12 = _normalize_soc(payload.get("12v_soc", payload.get("soc_12v")))
-
-    if soc_24 is None and soc_12 is None:
-        return False, "Передай коректні значення 24v_soc або 12v_soc (0..100)"
-
-    state, admin_chat_id = await load_persistent_state(bot, None)
-    if admin_chat_id is None:
-        return False, "Невідомий головний чат. Напиши /start у групі."
-
-    parsed_ts = _parse_optional_local_dt(payload.get("timestamp"))
-    now_iso = (parsed_ts or datetime.now(KYIV_TZ).replace(tzinfo=None)).isoformat()
-    bat = state.get("_battery") if isinstance(state.get("_battery"), dict) else {}
-
-    if soc_24 is not None:
-        bat["soc_24v"] = soc_24
-    if soc_12 is not None:
-        bat["soc_12v"] = soc_12
-    bat["updated_at"] = now_iso
-
-    state["_battery"] = bat
-    meta = state.get("_meta", {}) if isinstance(state.get("_meta"), dict) else {}
-    meta["admin_chat_id"] = admin_chat_id
-    state["_meta"] = meta
-
-    await save_persistent_state(bot, admin_chat_id, state)
-    return True, "OK"
-
-
-def get_battery_lines(state: dict, ref_dt: datetime | None = None) -> list[str]:
-    bat = state.get("_battery")
-    if not isinstance(bat, dict):
-        return []
-
-    soc_24 = bat.get("soc_24v")
-    soc_12 = bat.get("soc_12v")
-    if soc_24 is None and soc_12 is None:
-        return []
-
-    now_local = ref_dt or datetime.now(KYIV_TZ).replace(tzinfo=None)
-    updated_dt = _parse_optional_local_dt(bat.get("updated_at"))
-
-    stale_suffix = ""
-    if updated_dt is None:
-        stale_suffix = " *(час оновлення невідомий)*"
-    else:
-        age_sec = (now_local - updated_dt).total_seconds()
-        if age_sec >= BATTERY_STALE_MINUTES * 60:
-            stale_suffix = f" *(оновлено {format_duration(age_sec)} тому)*"
-
-    v24_str = f"*{soc_24}%*" if soc_24 is not None else "*н/д*"
-    v12_str = f"*{soc_12}%*" if soc_12 is not None else "*н/д*"
-    return [
-        f"🔋 Акумулятор 24В: {v24_str}{stale_suffix}",
-        f"🔋 Акумулятор 12В: {v12_str}{stale_suffix}",
-    ]
 
 
 # --- Парсинг графіка @electronewsboryspil для групи 5.2 ---
@@ -517,16 +431,10 @@ def parse_keenetic_message(text: str, fallback_dt: datetime):
 def build_status_text(state: dict) -> str:
     clients = {k: v for k, v in state.items() if not k.startswith("_") and isinstance(v, dict)}
     now_local = datetime.now(KYIV_TZ).replace(tzinfo=None)
-    bat_lines = get_battery_lines(state, now_local)
 
     if not clients:
         sched_lines = get_schedule_summary_lines(state, now_local, None)
-        extra_parts = []
-        if sched_lines:
-            extra_parts.append("\n".join(sched_lines))
-        if bat_lines:
-            extra_parts.append("\n".join(bat_lines))
-        extra = ("\n\n" + "\n\n".join(extra_parts)) if extra_parts else ""
+        extra = ("\n\n" + "\n".join(sched_lines)) if sched_lines else ""
         return f"Поки що немає збережених даних про клієнтів.{extra}"
 
     blocks = ["📊 *Поточний стан:*"]
@@ -561,9 +469,6 @@ def build_status_text(state: dict) -> str:
         sched_lines = get_schedule_summary_lines(state, now_local, is_conn)
         if sched_lines:
             lines.extend(sched_lines)
-
-        if bat_lines:
-            lines.extend(bat_lines)
 
         blocks.append("\n".join(lines))
 
@@ -858,14 +763,6 @@ async def _serve_http(app):
                         ok, msg_res = await process_event_text(app.bot, text, None, dt)
                         code = 200 if ok else 400
                         writer.write(_http_response(code, msg_res))
-            elif path == "/battery" and method == "POST":
-                if EVENT_SECRET and headers.get("x-event-secret", "") != EVENT_SECRET:
-                    writer.write(_http_response(401, "Unauthorized"))
-                else:
-                    payload = json.loads(body_bytes.decode("utf-8"))
-                    ok, msg_res = await update_battery_state(app.bot, payload)
-                    code = 200 if ok else 400
-                    writer.write(_http_response(code, msg_res))
             else:
                 writer.write(_http_response(200, "OK"))
 
