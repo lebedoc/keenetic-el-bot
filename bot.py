@@ -7,15 +7,12 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from telegram import (
     Bot,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
     Update,
 )
 from telegram.ext import (
     ApplicationBuilder,
-    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -37,7 +34,6 @@ KYIV_TZ = timezone(timedelta(hours=2))
 STATE_HEADER = "⚙️ STATE_DB (не видаляти):"
 
 BTN_STATUS = "📊 Статус"
-BTN_RESET = "🔄 Скинути статистику"
 BTN_SYNC = "📅 Оновити графік"
 
 UA_MONTHS = {
@@ -58,22 +54,8 @@ UA_MONTHS = {
 
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [
-            [KeyboardButton(BTN_STATUS), KeyboardButton(BTN_SYNC)],
-            [KeyboardButton(BTN_RESET)],
-        ],
+        [[KeyboardButton(BTN_STATUS), KeyboardButton(BTN_SYNC)]],
         resize_keyboard=True,
-    )
-
-
-def get_reset_confirm_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✅ Так, скинути", callback_data="confirm_reset"),
-                InlineKeyboardButton("❌ Скасувати", callback_data="cancel_reset"),
-            ]
-        ]
     )
 
 
@@ -346,7 +328,7 @@ def get_schedule_summary_lines(state: dict, ref_dt: datetime, is_connected: bool
     today_str = ref_dt.strftime("%Y-%m-%d")
     sched_date = sched.get("date", "")
     if sched_date and sched_date != today_str:
-        return [f"**📅 Графік 5.2: застарів (був на {sched_date})**"]
+        return [f"*🗓 Графік 5.2: застарів (був на {sched_date})*"]
 
     slots = sched["slots"]
     now_mins = ref_dt.hour * 60 + ref_dt.minute
@@ -358,7 +340,7 @@ def get_schedule_summary_lines(state: dict, ref_dt: datetime, is_connected: bool
             active_slot = (s, e)
             break
 
-    lines = [f"**🗓 Графік 5.2: {slots_str}**"]
+    lines = [f"*🗓 Графік 5.2: {slots_str}*"]
 
     if active_slot is not None:
         end_str = _minutes_to_hhmm(active_slot[1])
@@ -460,16 +442,15 @@ def build_status_text(state: dict) -> str:
     for client, info in clients.items():
         current_status = info.get("last_status", "unknown")
         last_change = info.get("last_change")
-        total_disc_sec = float(info.get("total_disconnected_seconds", 0.0))
 
         if current_status == "connected":
-            badge = "🟢 Підключено"
+            badge = "🟢Підключено"
             is_conn = True
         elif current_status == "disconnected":
-            badge = "🔴 Відключено"
+            badge = "🔴Відключено"
             is_conn = False
         else:
-            badge = f"⚪ Невідомо (`{current_status}`)"
+            badge = f"⚪Невідомо (`{current_status}`)"
             is_conn = None
 
         display_name = format_client_name(client)
@@ -477,7 +458,6 @@ def build_status_text(state: dict) -> str:
             f"\n{badge}",
             f"📌 *{display_name}*",
             f"🕒 Остання зміна: `{format_dt(last_change)}`",
-            f"⏳ Накопичено без зв'язку: *{format_duration(total_disc_sec)}*",
         ]
 
         if current_status == "disconnected" and info.get("last_disconnected"):
@@ -517,7 +497,7 @@ async def sync_schedule_now(bot: Bot, fallback_chat_id: int | None = None) -> tu
 
     slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in parsed["slots"])
     as_of_txt = f" (станом на {parsed['as_of']})" if parsed.get("as_of") else ""
-    return True, f"✅ Графік 5.2 на `{parsed['date']}`{as_of_txt} оновлено:\n**🗓 Графік 5.2: {slots_str}**"
+    return True, f"✅ Графік 5.2 на `{parsed['date']}`{as_of_txt} оновлено:\n*🗓 Графік 5.2: {slots_str}*"
 
 
 async def background_schedule_loop(bot: Bot):
@@ -539,7 +519,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
             state["_schedule"] = sched_parsed
             await save_persistent_state(bot, admin_chat_id, state)
             slots_str = ", ".join(f"{_minutes_to_hhmm(s)}–{_minutes_to_hhmm(e)}" for s, e in sched_parsed["slots"])
-            return True, f"✅ Графік 5.2 збережено: **{slots_str}**"
+            return True, f"✅ Графік 5.2 збережено: *{slots_str}*"
 
     parsed = parse_keenetic_message(text, fallback_dt)
     if not parsed:
@@ -570,7 +550,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
                     outage_count += 1
                     total_disc_sec += diff
         client_state["last_connected"] = event_dt.isoformat()
-        status_label = "🟢 Підключено"
+        status_label = "🟢Підключено"
         is_conn = True
     else:
         last_conn = client_state.get("last_connected")
@@ -580,7 +560,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
             if diff >= 0:
                 duration_line = f"\n⏱ Було підключено: *{format_duration(diff)}*"
         client_state["last_disconnected"] = event_dt.isoformat()
-        status_label = "🔴 Відключено"
+        status_label = "🔴Відключено"
         is_conn = False
 
     client_state["last_status"] = status
@@ -694,45 +674,6 @@ async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(res_text, parse_mode="Markdown", reply_markup=get_main_keyboard())
 
 
-async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    if not msg:
-        return
-
-    await msg.reply_text(
-        "⚠️ Скинути накопичений час без світла?\n"
-        "*(Поточний статус підключення збережеться)*",
-        parse_mode="Markdown",
-        reply_markup=get_reset_confirm_keyboard(),
-    )
-
-
-async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.message:
-        return
-
-    await query.answer()
-
-    if query.data == "cancel_reset":
-        await query.edit_message_text("❎ Скидання статистики скасовано.")
-        return
-
-    if query.data == "confirm_reset":
-        chat_id = query.message.chat_id
-        state, admin_chat_id = await load_persistent_state(context.bot, chat_id)
-        if admin_chat_id is None:
-            admin_chat_id = chat_id
-
-        for key, info in state.items():
-            if not key.startswith("_") and isinstance(info, dict):
-                info["outage_count"] = 0
-                info["total_disconnected_seconds"] = 0.0
-
-        await save_persistent_state(context.bot, admin_chat_id, state)
-        await query.edit_message_text("🔄 Статистику обнулено.")
-
-
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg or not msg.text:
@@ -744,9 +685,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text == BTN_SYNC:
         await sync_command(update, context)
-        return
-    if text == BTN_RESET:
-        await reset_command(update, context)
         return
 
     source_dt = (
@@ -855,8 +793,6 @@ async def run_app():
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("sync", sync_command))
-    app.add_handler(CommandHandler("reset", reset_command))
-    app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
 
     webhook_path = f"/{BOT_TOKEN}"
