@@ -103,11 +103,27 @@ def resolve_admin_chat_id(fallback_chat_id: int | None = None) -> int | None:
     return fallback_chat_id
 
 
+def _state_last_activity_dt(state: dict) -> datetime | None:
+    latest = None
+    for k, v in state.items():
+        if k.startswith("_") or not isinstance(v, dict):
+            continue
+        for field in ("last_change", "last_connected", "last_disconnected"):
+            raw = v.get(field)
+            if isinstance(raw, str) and raw:
+                try:
+                    dt = datetime.fromisoformat(raw)
+                    if latest is None or dt > latest:
+                        latest = dt
+                except ValueError:
+                    pass
+    return latest
+
+
 async def load_persistent_state(bot: Bot, fallback_chat_id: int | None = None) -> tuple[dict, int | None]:
     admin_id = resolve_admin_chat_id(fallback_chat_id)
     local = load_local_state()
-    if local:
-        return local, admin_id
+    pinned_data = None
 
     if admin_id is not None:
         try:
@@ -115,14 +131,25 @@ async def load_persistent_state(bot: Bot, fallback_chat_id: int | None = None) -
             pinned = getattr(chat, "pinned_message", None)
             if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
                 raw_json = pinned.text[len(STATE_HEADER):].strip()
-                data = json.loads(raw_json)
-                if isinstance(data, dict):
-                    save_local_state(data)
-                    return data, admin_id
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    pinned_data = parsed
         except Exception as e:
             print(f"Не вдалося прочитати стан із закріпленого повідомлення: {e}")
 
-    return {}, admin_id
+    if pinned_data and local:
+        p_dt = _state_last_activity_dt(pinned_data)
+        l_dt = _state_last_activity_dt(local)
+        if p_dt and (not l_dt or p_dt >= l_dt):
+            save_local_state(pinned_data)
+            return pinned_data, admin_id
+        return local, admin_id
+
+    if pinned_data:
+        save_local_state(pinned_data)
+        return pinned_data, admin_id
+
+    return local, admin_id
 
 
 async def save_persistent_state(bot: Bot, admin_chat_id: int, state: dict) -> None:
@@ -130,20 +157,20 @@ async def save_persistent_state(bot: Bot, admin_chat_id: int, state: dict) -> No
     payload = f"{STATE_HEADER}\n{json.dumps(state, ensure_ascii=False)}"
 
     try:
-        chat = await bot.get_chat(admin_id)
+        chat = await bot.get_chat(admin_chat_id)
         pinned = getattr(chat, "pinned_message", None)
         if pinned and pinned.text and pinned.text.startswith(STATE_HEADER):
             if pinned.text != payload:
                 await bot.edit_message_text(
-                    chat_id=admin_id,
+                    chat_id=admin_chat_id,
                     message_id=pinned.message_id,
                     text=payload,
                 )
             return
 
-        sent = await bot.send_message(chat_id=admin_id, text=payload)
+        sent = await bot.send_message(chat_id=admin_chat_id, text=payload)
         await bot.pin_chat_message(
-            chat_id=admin_id,
+            chat_id=admin_chat_id,
             message_id=sent.message_id,
             disable_notification=True,
         )
@@ -421,7 +448,7 @@ def parse_keenetic_message(text: str, fallback_dt: datetime):
         mm = int(time_match.group(2))
         ss = int(time_match.group(3)) if time_match.group(3) else 0
         candidate = event_dt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
-        if not date_match and candidate > fallback_dt:
+        if not date_match and (candidate - fallback_dt).total_seconds() > 300:
             candidate -= timedelta(days=1)
         event_dt = candidate
 
@@ -559,6 +586,7 @@ async def process_event_text(bot: Bot, text: str, source_chat_id: int | None, fa
             diff = (event_dt - prev_dt).total_seconds()
             if diff >= 0:
                 duration_line = f"\n⏱ Було підключено: *{format_duration(diff)}*"
+        # Завжди оновлюємо початок поточного відключення на момент цієї події
         client_state["last_disconnected"] = event_dt.isoformat()
         status_label = "🔴Відключено"
         is_conn = False
